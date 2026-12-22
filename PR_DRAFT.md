@@ -4,13 +4,15 @@
 
 ### 1. What outcome do you want to achieve?
 
-Fit more long-context requests in the same KV budget on Gemma 4 E2B/E4B. On E2B at 32k context, the same pool holds 2.3x to 2.7x more tokens. This is a capacity change; no latency gain is claimed.
+Fit more long-context requests in the same KV budget on Gemma 4 E2B/E4B. On E2B at 32k context, the same pool holds 2.3x to 2.7x more tokens. This is a capacity change, not a decode speedup.
 
 ### 2. Does this PR break anything (behavior, API, config, model support)?
 
 No API or config changes. Gemma 4 E2B/E4B now use grouped KV allocation by default on MLX. `--disable-hybrid-kv-cache-manager` restores the dense layout.
 
 One behavior change: with prefix caching on, the second request to share a prefix no longer hits the cache (main reused 2,992 of 3,014 tokens). Later requests hit as before. Other grouped models already behave this way.
+
+Under KV pressure, more requests now run at once, so TTFT drops but each request decodes more slowly (numbers below). `--max-num-seqs` limits this.
 
 ## Purpose
 
@@ -50,9 +52,46 @@ Capacity reported at startup, 640 MiB KV pool, 32k context:
 | 2048 | 36,400 tokens (1.11x) | 85,112 tokens (2.60x) | 2.3x |
 | 512 | 36,400 tokens (1.11x) | 99,676 tokens (3.04x) | 2.7x |
 
-Six concurrent 8,192-token prompts, 512 MiB pool, batch budget 2048: peak running requests went from 3 to 6, with no preemptions.
+Serving, ABBA order (main, change, change, main), one server start per run. Twelve 8,192-token prompts, six at a time, 512 MiB KV pool. Each cell shows both runs:
 
-**TODO before opening: swap-free ABBA `vllm bench serve` results.** The only serving run so far was a single pass on a Mac that was using swap, so its latency is not reported.
+| Metric | main | this PR |
+|---|---:|---:|
+| Peak requests running | 3 / 3 | 6 / 6 |
+| p50 TTFT (s) | 50.6 / 50.5 | 23.9 / 23.9 |
+| p99 TTFT (s) | 72.8 / 73.0 | 70.7 / 70.9 |
+| p50 TPOT (ms) | 381 / 358 | 816 / 707 |
+| p99 TPOT (ms) | 659 / 666 | 1051 / 1121 |
+| p50 E2EL (s) | 68.9 / 66.1 | 73.8 / 73.9 |
+| p99 E2EL (s) | 100.7 / 99.8 | 144.2 / 133.6 |
+| Total throughput (tok/s) | 644 / 642 | 659 / 660 |
+
+This is a trade-off, not a speedup. Twice as many requests run at once, so median TTFT halves, but TPOT roughly doubles and p99 E2EL rises by about 39%. Throughput is about flat because the M1 GPU is already saturated.
+
+The slowdown comes from the higher concurrency, not from the grouped layout. With both sides capped at three requests (`--max-num-seqs 3`, six prompts), they match:
+
+| Metric | main | this PR |
+|---|---:|---:|
+| p50 TTFT (s) | 20.5 / 20.7* | 20.5 / 20.5 |
+| p50 TPOT (ms) | 203 / 204* | 203 / 203 |
+| p99 TPOT (ms) | 600 / 502* | 498 / 498 |
+| Total throughput (tok/s) | 639 / 633* | 639 / 637 |
+
+\* The Mac swapped out about 1.3 GB during this run. The other seven runs had no swap-outs while measuring. No run had failed requests or preemptions. Other apps were open.
+
+```sh
+vllm serve mlx-community/gemma-4-e2b-it-4bit --served-model-name bench \
+  --generation-config vllm --max-model-len 9216 --max-num-seqs 6 \
+  --max-num-batched-tokens 2048 --kv-cache-memory-bytes 536870912 \
+  --no-enable-prefix-caching
+
+vllm bench serve --model mlx-community/gemma-4-e2b-it-4bit \
+  --served-model-name bench --backend openai --endpoint /v1/completions \
+  --dataset-name random --random-input-len 8192 --random-output-len 64 \
+  --random-range-ratio '{"input": 0, "output": 0.5}' --num-prompts 12 \
+  --num-warmups 1 --request-rate inf --max-concurrency 6 --ignore-eos \
+  --temperature 0 --seed 713 --percentile-metrics ttft,tpot,e2el \
+  --metric-percentiles 50,99
+```
 
 At 8k context with an 8192-token batch budget, vLLM's planner gives no gain and no loss (calculated, not measured).
 
